@@ -773,10 +773,31 @@
        * @param {string} htmlString - The HTML string to strip
        * @returns {string} The plain text content with surrounding whitespace trimmed
        */
-      function stripHtml(htmlString) {
-        const temp = document.createElement('div');
-        temp.innerHTML = htmlString;
-        return (temp.textContent || temp.innerText || '').trim();
+      function stripHtml(html) {
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const blockTags = new Set([
+          "p", "div", "section", "article", "li",
+          "h1", "h2", "h3", "h4", "h5", "h6"
+        ]);
+
+        function extract(node) {
+          if (node.nodeType === Node.TEXT_NODE) {
+            return node.nodeValue.replace(/\s+/g, " ");
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return "";
+
+          const tag = node.tagName.toLowerCase();
+          if (["style", "script", "noscript", "template"].includes(tag)) return "";
+          if (tag === "br") return "\n";
+
+          const text = Array.from(node.childNodes, extract).join("");
+          return blockTags.has(tag) ? `\n${text}\n` : text;
+        }
+
+        return extract(doc.body)
+          .replace(/[ \t]*\n[ \t]*/g, "\n")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim();
       }
 
       /**
@@ -792,12 +813,12 @@
         const descriptionText = stripHtml(metadata.description ?? '');
 
         let displayText;
-        if (summaryText) {
+        if (summaryText && summaryText.length <= 250) {
           displayText = summaryText;
-        } else if (descriptionText) {
+        } else if (descriptionText && descriptionText.length <= 250) {
           displayText = descriptionText;
         } else {
-          displayText = 'No description provided by workflow author';
+          displayText = 'No short description provided by workflow author';
         }
 
         // Build the DOM safely (textContent avoids XSS from .jip content)
