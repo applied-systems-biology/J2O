@@ -371,6 +371,31 @@
       right: 399px;
     }
 
+    /* Global (project-wide) parameter rows: label on the left, field on the right */
+    #jipipe_form_container .global-parameter-row {
+      flex-direction: row;
+      align-items: center;
+      gap: var(--space-sm);
+    }
+
+    #jipipe_form_container .global-parameter-row .tooltip-container {
+      flex: 1;
+      margin-bottom: 0;
+    }
+
+    #jipipe_form_container .global-parameter-row .tooltip-container label {
+      margin-bottom: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    #jipipe_form_container .global-parameter-row input[type="checkbox"] {
+      width: auto;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+
     .tooltip-container {
     display: flex;
     align-items: center;
@@ -1130,6 +1155,107 @@
       }
 
       /**
+       * Create input fields for global (project-wide) parameters from the .jip file metadata (JIPipe 5+ only).
+       * Those are the parameters stored under the project metadata key
+       * "metadata" -> "global-parameters" -> "parameters".
+       * They are shown and editable like the node parameters, but are passed to JIPipe via the project-wide
+       * override path "/Key" (i.e. the parameter path without the node UUID part) so they overwrite the
+       * project-wide parameter with the same key in all nodes that reference it.
+       *
+       * @param {HTMLElement} container - The container to display the content in
+       */
+      function createGlobalParameterFields(container) {
+        try{
+          // Project-wide parameters are only supported in JIPipe 5.0.0 and later
+          if (jip_file_major_version < 5) return;
+
+          const globalParams = jip_file_content?.metadata?.["global-parameters"]?.parameters;
+          if (!globalParams || Object.keys(globalParams).length === 0) return;
+
+          for (const [paramKey, param] of Object.entries(globalParams)) {
+            // Skip hidden parameters
+            if (param?.hidden) continue;
+
+            const fieldClass = param?.["field-class"] ?? "java.lang.String";
+            const isBoolean = fieldClass === "java.lang.Boolean";
+            const allowedValues = param?.["allowed-values"] ?? [];
+            const isTomSelect = fieldClass === "java.lang.String" && allowedValues.length > 0;
+
+            // Project-wide override path: omit the node UUID part of the parameter path
+            const overrideKey = `/${paramKey}`;
+
+            // Register the project default value as the base override (used as placeholder for the field)
+            const defaultRawValue = param?.value;
+            jip_file_parameter_overrides[overrideKey] = defaultRawValue;
+
+            // Display metadata from the parameter definition
+            const paramName = param?.name ?? paramKey;
+            const raw_description = param?.description ?? '';
+            const tempDiv = document.createElement("div");
+            tempDiv.innerHTML = raw_description;
+            const description = (tempDiv.textContent || tempDiv.innerText || "No description set in project overview.").replace(/\n/g, ' ').replace(/\s+/g, ' ').trim();
+
+            // Placeholder shown when the field is left empty (unwraps expression objects)
+            const placeholderValue = (typeof defaultRawValue === "object" && defaultRawValue !== null)
+              ? (defaultRawValue["expression"] ?? defaultRawValue)
+              : (defaultRawValue ?? "");
+
+            // Create basic DOM elements (row with label + tooltip on the left, field on the right)
+            const row = document.createElement('div');
+            row.className = 'input-row global-parameter-row';
+
+            const tooltip_container = document.createElement('div');
+            tooltip_container.className = 'tooltip-container';
+
+            const tooltip = document.createElement('div');
+            tooltip.className = 'tooltip';
+            tooltip.textContent = '?';
+            tooltip.setAttribute("data-tooltip", description);
+
+            const label = document.createElement('label');
+            label.htmlFor = overrideKey;
+            label.textContent = paramName;
+
+            tooltip_container.appendChild(tooltip);
+            tooltip_container.appendChild(label);
+            row.append(tooltip_container);
+
+            if (isBoolean) {
+              // Checkbox: the checked state is the real value (not the placeholder)
+              const checkbox = document.createElement('input');
+              checkbox.type = "checkbox";
+              checkbox.id = overrideKey;
+              checkbox.checked = defaultRawValue === true;
+              row.append(checkbox);
+              container.appendChild(row);
+            } else if (isTomSelect) {
+              // Select element with the fixed list of allowed values
+              const select_element = document.createElement('select');
+              select_element.id = overrideKey;
+              select_element.placeholder = placeholderValue;
+              select_element.multiple = false;
+              const items = allowedValues.map(value => ({ value: value, name: value }));
+              row.append(select_element);
+              container.appendChild(row);
+              transformSelectElementToTomSelect(element=select_element, option_items=items, placeholder_value=placeholderValue, section="ref-parameter");
+            } else {
+              // Plain text input
+              const raw_input = document.createElement('input');
+              raw_input.type = "text";
+              raw_input.id = overrideKey;
+              raw_input.name = paramName;
+              raw_input.placeholder = placeholderValue;
+              row.append(raw_input);
+              container.appendChild(row);
+            }
+          }
+        }catch(err){
+          console.error(`${err.name} constructing Global Parameter input fields: ${err.message}`);
+          container.innerHTML = `<p style="color:red;">${err.name} constructing Global Parameter input fields: ${err.message}</p>`;
+        }
+      }
+
+      /**
        * Create input fields for project IDs based on the output nodes in the given .jip file nodeMap.
        * @param {JSON} nodesMap - The map of nodes in the selected .jip file
        * @param {JSON} userDirectories - The user directories stored in the .jip file
@@ -1255,8 +1381,12 @@
           // Iterate the parameter_override dict to change the values according to user input
           for (const [key, _] of Object.entries(stale_jip_file_parameter_overrides_copy)) {
 
+            // Global parameters use a project-wide override path ("/Key").
+            // Unlike reference parameters they may be left empty by the user.
+            const isGlobalParameter = key.startsWith("/");
+
             // Get the input error from DOM element. If it does not exist, skip!
-            const { exists, inputValue } = getInputValueOrThrow(key, global_variable_snapshot.override_DOM_elements_map);
+            const { exists, inputValue } = getInputValueOrThrow(key, global_variable_snapshot.override_DOM_elements_map, isGlobalParameter);
             if(!exists){
               debug(`No input DOM element for ${key} (stored in parameter override)!`);
               continue;
@@ -1266,6 +1396,13 @@
             const paramTypes = global_variable_snapshot.jip_file_content?.["jipipe:doc:parameters"]?.["types"];
             const paramType = paramTypes?.[key];
             if (inputValue === "Original data" || (paramType && paramType.includes("optional"))){
+              delete job_parameter_override[key];
+              continue;
+            }
+
+            // Empty global parameters are allowed (no error, unlike reference parameters):
+            // drop the override so JIPipe falls back to the value stored in the .jip project file
+            if (isGlobalParameter && typeof inputValue !== "boolean" && String(inputValue).trim() === ""){
               delete job_parameter_override[key];
               continue;
             }
@@ -1289,7 +1426,9 @@
             }else{
               finalValue = transformToJIPipeCompatibleValue(inputValue, key, paramType);
               // Record the editable parameter value set by the user
-              run_metadata[`Parameter (${key})`] = inputValue;
+              // (global parameters use the project-wide override path "/Key")
+              const paramLabel = key.startsWith("/") ? "Global Parameter" : "Parameter";
+              run_metadata[`${paramLabel} (${key})`] = inputValue;
             }
 
             // Overwrite the entry with the JIPipe compatible value
@@ -1379,10 +1518,13 @@
 
       /**
        * Saves the images from the OMERO dataset specified by dataset_ID to the given destination_path.
+       * The server queues a background download (Celery task) and returns a download_id immediately,
+       * so long OMERO downloads do not hit web-server/proxy timeouts (HTTP 504/500 after ~60s).
+       * The actual progress is tracked via pollInputDownloadStatus().
        * @param {string} destination_path - Path to the destination folder.
        * @param {string} IDs - The OMERO ID(s) (comma separated) from which the image or file should be saved.
        * @param {string} validInputKey - A key that is considered valid input for the input nodes. This is used to determine how the folder structure will be done by save_input_to_server.
-       * @returns {dict} - Returns either info about the saved data in form of JSON or the raw response if it is not JSON.
+       * @returns {dict} - Returns the parsed result of the finished download (info about the saved data).
       */
       async function saveInputToServer(destination_path, IDs, validInputKey) {
         const res = await fetch('/J2O/save_input_to_server/', {
@@ -1390,30 +1532,69 @@
           credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
-            'X-CSRFToken': csrftoken,
-            'Accept': 'application/json'
+            'X-CSRFToken': csrftoken
           },
           body: JSON.stringify({ path: destination_path, ids: IDs, input_key: validInputKey })
         });
 
-        const contentType = res.headers.get('content-type') || '';
         const raw = await res.text();
         let data = null;
-
-        if (contentType.includes('application/json')) {
-          try { data = JSON.parse(raw); } catch {}
-        }
+        try { data = JSON.parse(raw); } catch {}
 
         if (!res.ok) {
           console.error('save_input_to_server failed', { status: res.status, body: raw });
           throw new Error((data && data.error) || `HTTP ${res.status}`);
         }
-
-        if (!data) {
-          console.warn('Non-JSON response:', raw.slice(0, 500));
-          return { raw };
+        if (!data || !data.download_id) {
+          console.error('save_input_to_server returned no download_id', { status: res.status, body: raw });
+          throw new Error('save_input_to_server did not return a download_id');
         }
-        return data;
+
+        return await pollInputDownloadStatus(data.download_id);
+      }
+
+      /**
+       * Polls the status endpoint of a background input download until it finishes.
+       * Status payloads are published by the Celery worker into the shared cache:
+       * queued -> running -> done (contains the download result) | error (contains error/trace).
+       * @param {string} downloadId - The download_id returned by saveInputToServer().
+       * @returns {dict} - Returns the parsed result of the finished download (info about the saved data).
+      */
+      async function pollInputDownloadStatus(downloadId) {
+        const POLL_INTERVAL_MS = 2000;
+        const MAX_WAIT_MS = 30 * 60 * 1000; // Give up after 30 minutes
+        const deadline = Date.now() + MAX_WAIT_MS;
+        let pollCount = 0;
+
+        while (Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+          pollCount++;
+
+          const res = await fetch(`/J2O/check_input_download_status/${downloadId}/`, {
+            method: 'GET',
+            credentials: 'same-origin'
+          });
+
+          let status = null;
+          try { status = await res.json(); } catch {}
+
+          if (!res.ok) {
+            console.error('check_input_download_status failed', { status: res.status, body: status });
+            throw new Error((status && status.error) || `HTTP ${res.status}`);
+          }
+
+          if (status.status === 'done') {
+            debug(`save_input_to_server finished after ${pollCount} poll(s)`);
+            return status.result || {};
+          }
+          if (status.status === 'error') {
+            console.error('save_input_to_server background download failed', status);
+            throw new Error(status.error || 'Background download failed');
+          }
+          // 'queued' or 'running' -> keep polling
+        }
+
+        throw new Error(`Background download timed out after 30 minutes (download_id: ${downloadId})`);
       }
 
       /**
@@ -1881,6 +2062,11 @@
       */
       function transformToJIPipeCompatibleValue(inputValue, key, paramType){
         try{
+          // Boolean inputs (e.g. global boolean parameters from checkboxes) keep their native value
+          if (typeof inputValue === "boolean") {
+            return inputValue;
+          }
+
           // Always trim the input value to remove leading and trailing whitespace
           const trimmedInput = inputValue.trim();
 
@@ -2059,27 +2245,33 @@
 
       /**
        * Gets the input value from the relevant_DOM_elements map.
-       * Throws an error when no input is given.
+       * Throws an error when no input is given (unless allowEmpty is true).
        * @param {string} domID
        * @param {Object} relevant_DOM_elements_maps
+       * @param {boolean} [allowEmpty=false] - When true, empty input is permitted and an empty string is returned instead of throwing.
        */
-      function getInputValueOrThrow(domID, relevant_DOM_elements_map) {
+      function getInputValueOrThrow(domID, relevant_DOM_elements_map, allowEmpty = false) {
         const relevant_DOM_element = relevant_DOM_elements_map[domID];
         if (!relevant_DOM_element) return { exists: false, inputValue: null };
 
         let value;
 
+        if (relevant_DOM_element.tagName === "INPUT" && relevant_DOM_element.type === "checkbox") {
+          // Checkbox fields (e.g. global boolean parameters) use their checked state as value
+          return { exists: true, inputValue: relevant_DOM_element.checked === true };
+        }
+
         if (relevant_DOM_element.tagName === "SELECT" && relevant_DOM_element.multiple) {
           const arr = relevant_DOM_element.selectedValues || [];
           value = arr.length ? arr.join(", ") : relevant_DOM_element.placeholder;
 
-          if (!value) {
+          if (!value && !allowEmpty) {
             throw new Error("Empty input fields must be filled!");
           }
         } else {
           value = relevant_DOM_element.value !== "" ? relevant_DOM_element.value : relevant_DOM_element.placeholder;
 
-          if (!value) {
+          if (!value && !allowEmpty) {
             throw new Error("Empty input fields must be filled!");
           }
         }
@@ -2111,6 +2303,8 @@
 
             const common_properties = {
               tagName: relevant_DOM_element.tagName,
+              type: relevant_DOM_element.type ?? "",
+              checked: relevant_DOM_element.checked === true,
               value: "value" in relevant_DOM_element ? relevant_DOM_element.value : "",
               placeholder: "placeholder" in relevant_DOM_element ? relevant_DOM_element.placeholder : "",
             };
@@ -2239,6 +2433,7 @@
                 renderWorkflowDescription(jip_file_content, document.getElementById('workflow-description'));
                 await createDatasetInputFields(nodesMap, userDirectories, tempInput);
                 createParameterFields(nodesMap, tempParams);
+                createGlobalParameterFields(tempParams);
                 await createOutputProjectInputFields(nodesMap, userDirectories, tempOutput);
 
                 // Start button only enabled if the .jip file has at least one input and one output node

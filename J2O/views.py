@@ -26,7 +26,7 @@ from django.views.decorators.http import require_GET, require_POST
 from django.views.decorators.csrf import csrf_protect
 
 from JIPipePlugin.celery import app
-from J2O.tasks import run_jipipe_ephemeral
+from J2O.tasks import run_jipipe_ephemeral, download_omero_input_task
 from celery.result import AsyncResult
 
 import omero
@@ -43,6 +43,9 @@ JIPIPE_TEMP_DIR = settings.J2O_TEMP_DIR
 
 # Time (in seconds) to keep PIDs in cache before expiring (None == never expire)
 CACHE_TIMEOUT: Optional[int] = None
+
+# Time (in seconds) to keep input-download status entries in the shared cache before expiring
+INPUT_DOWNLOAD_STATUS_TTL = 6 * 60 * 60
 
 # Initialize the logger
 logger = logging.getLogger(__name__)
@@ -1164,34 +1167,27 @@ def download_original_file_with_ctx(conn, obj, target_path, gid, chunk_size=1024
     finally:
         rfs.close()
 
-@require_POST
-@login_required()
-def save_input_to_server(request, conn=None, **kwargs):
+
+def run_input_download(conn, out_dir, input_key, raw_ids):
     """
     Copy content of OMERO objects (Datasets, Plates, or OriginalFiles) to a temp
     directory on the server so they can be used as JIPipe workflow input.
-    Expects a JSON body with 'path' (output directory), 'input_key' (the
-    folder structure mode: 'folder-path', 'folder-paths', 'file-name', or
-    'file-names'), and 'ids' (comma-separated prefixed OMERO IDs).
-    Returns a JSON response with the number of processed/saved files, the
+    Returns the JsonResponse with the number of processed/saved files, the
     per-file save results, any errors, and the destination path(s).
 
-    URL: J2O/save_input_to_server/
-    param request: Django HTTP request object
-    param conn: OMERO connection object (optional, used for user context)
+    Called by download_omero_input_task (J2O.tasks) for background downloads
+    queued by save_input_to_server, so that long downloads do not hit
+    web-server/proxy/gateway timeouts (HTTP 504/500 after ~60s).
+
+    param conn: OMERO BlitzGateway connection used to read the data
+    param out_dir: Absolute path of the destination directory
+    param input_key: Folder structure mode: 'folder-path', 'folder-paths',
+                     'file-name', or 'file-names'
+    param raw_ids: List of prefixed OMERO IDs (e.g. "Dataset:123")
     """
     try:
-        try:
-            payload = json.loads(request.body.decode('utf-8'))
-        except Exception as e:
-            return JsonResponse({'error': f'Invalid JSON: {e}'}, status=400)
-
-        out_dir = payload['path']
-        input_key = payload['input_key']
-
         # Parse prefixed IDs (e.g. "Dataset:123" -> ("Dataset", 123), "Plate:456" -> ("Plate", 456))
         # Unprefixed numeric IDs default to ("Dataset", id) for backward compatibility
-        raw_ids = [x.strip() for x in payload['ids'].split(",") if x.strip()]
         ids = [parse_prefixed_id(raw_id) for raw_id in raw_ids]
 
         if conn is None:
@@ -1660,7 +1656,99 @@ def save_input_to_server(request, conn=None, **kwargs):
         return JsonResponse({'error': f'Missing key {e} in request JSON'}, status=400)
     except BaseException as e:
         return JsonResponse({'error': f'{e}', 'trace': traceback.format_exc()}, status=500)
-    
+
+
+@require_POST
+@login_required()
+def save_input_to_server(request, conn=None, **kwargs):
+    """
+    Queue a background download of OMERO objects (Datasets, Plates, or
+    OriginalFiles) to a temp directory on the server so they can be used as
+    JIPipe workflow input. Expects a JSON body with 'path' (output directory),
+    'input_key' (the folder structure mode: 'folder-path', 'folder-paths',
+    'file-name', or 'file-names'), and 'ids' (comma-separated prefixed OMERO
+    IDs). The download itself runs in a Celery worker
+    (download_omero_input_task), so long downloads do not hit web-server/proxy
+    timeouts (HTTP 504/500 after ~60s). Poll
+    check_input_download_status/<download_id>/ for progress and the result.
+
+    URL: J2O/save_input_to_server/
+    param request: Django HTTP request object
+    param conn: OMERO connection object (used to capture session + owner info)
+    """
+    try:
+        try:
+            payload = json.loads(request.body.decode('utf-8'))
+        except Exception as e:
+            return JsonResponse({'error': f'Invalid JSON: {e}'}, status=400)
+
+        out_dir = payload['path']
+        input_key = payload['input_key']
+
+        # Parse prefixed IDs (e.g. "Dataset:123" -> ("Dataset", 123), "Plate:456" -> ("Plate", 456))
+        # Unprefixed numeric IDs default to ("Dataset", id) for backward compatibility
+        raw_ids = [x.strip() for x in payload['ids'].split(",") if x.strip()]
+
+        if conn is None:
+            return JsonResponse({'error': 'No OMERO connection'}, status=401)
+
+        # Capture session identity while the request-scoped connection is alive;
+        # the Celery worker reconnects to OMERO with these credentials
+        session_uuid = conn.c.getSessionId()
+        host = conn.host
+        port = int(conn.port)
+        omero_user_name = conn.getUser().getName()
+
+        download_id = uuid.uuid4().hex
+        cache.set(
+            f"j2o_input_download_{download_id}",
+            {"download_id": download_id, "status": "queued", "omero_user": omero_user_name},
+            timeout=INPUT_DOWNLOAD_STATUS_TTL,
+        )
+        download_omero_input_task.apply_async(
+            args=[download_id, session_uuid, host, port, out_dir, input_key, raw_ids, omero_user_name],
+            task_id=download_id,
+            ignore_result=True,
+        )
+        return JsonResponse({'download_id': download_id, 'status': 'queued'}, status=202)
+
+    except KeyError as e:
+        return JsonResponse({'error': f'Missing key {e} in request JSON'}, status=400)
+    except BaseException as e:
+        return JsonResponse({'error': f'{e}', 'trace': traceback.format_exc()}, status=500)
+
+
+@require_GET
+@login_required()
+def check_input_download_status(request, download_id: str, conn=None, **kwargs) -> JsonResponse:
+    """
+    Return the status/result of a background input download started by
+    save_input_to_server. Status payloads are stored in the shared cache by
+    download_omero_input_task (J2O.tasks): queued -> running -> done | error.
+
+    URL: J2O/check_input_download_status/<download_id>/
+    param request: Django HTTP request object
+    param download_id: Unique identifier returned by save_input_to_server
+    param conn: OMERO connection object (used for ownership checks)
+    """
+    try:
+        if conn is None:
+            return JsonResponse({'error': 'No OMERO connection'}, status=401)
+
+        data = cache.get(f"j2o_input_download_{download_id}")
+        if data is None:
+            return JsonResponse({'error': f'Unknown or expired download_id: {download_id}'}, status=404)
+
+        # Only the user who started the download may read its status
+        if data.get("omero_user") != conn.getUser().getName():
+            return JsonResponse({'error': 'Not allowed to read this download status'}, status=403)
+
+        return JsonResponse(data, status=200)
+
+    except BaseException as e:
+        return JsonResponse({'error': f'{e}', 'trace': traceback.format_exc()}, status=500)
+
+
 @require_POST
 @login_required()
 def save_to_omero(request, conn=None, **kwargs):

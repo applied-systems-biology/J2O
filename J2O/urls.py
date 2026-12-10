@@ -18,6 +18,7 @@ urlpatterns = [
     path("create_temp_subdirectories/", views.create_temp_subdirectories, name="create_temp_subdirectories"),
     path("get_temp_output_subdirectories/", views.get_temp_output_subdirectories, name="get_temp_output_subdirectories"),
     path("save_input_to_server/", views.save_input_to_server, name="save_input_to_server"),
+    path("check_input_download_status/<str:download_id>/", views.check_input_download_status, name="check_input_download_status"),
     path("save_to_omero/", views.save_to_omero, name="save_to_omero"),
     path("remove_temp_directories/", views.remove_temp_directories, name="remove_temp_directories"),
 ]

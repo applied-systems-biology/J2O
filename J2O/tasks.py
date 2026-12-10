@@ -1,5 +1,5 @@
 from celery import shared_task
-import json, os, logging
+import json, os, logging, traceback
 from pathlib import Path
 from datetime import datetime
 from django.core.cache import cache
@@ -17,6 +17,9 @@ GPU_DEVICES = settings.GPU_DEVICES
 GPU_COUNT = settings.GPU_COUNT
 GPU_RESERVATION_TTL = int(settings.GPU_RESERVATION_TTL) if settings.GPU_RESERVATION_TTL != None else settings.GPU_RESERVATION_TTL
 JIPIPE_ARTIFACTS_DIR = settings.JIPIPE_ARTIFACTS_DIR
+
+# Time (in seconds) to keep input-download status entries in the shared cache before expiring
+INPUT_DOWNLOAD_STATUS_TTL = 6 * 60 * 60
 
 
 class GPUReservationError(RuntimeError):
@@ -401,3 +404,78 @@ def run_jipipe_ephemeral(self, session_uuid, host, port, jipipe_project_config: 
 
                 if conn:
                     conn.close(hard=False)
+
+
+@shared_task(bind=True, acks_late=True)
+def download_omero_input_task(self, download_id: str, session_uuid: str, host: str, port: int,
+                              out_dir: str, input_key: str, raw_ids: list, omero_user_name: str):
+    """
+    Download OMERO input objects (Datasets, Plates, or OriginalFiles) to the
+    server filesystem in the background so that long downloads do not hit
+    web-server/proxy timeouts (HTTP 504/500 after ~60s).
+
+    Runs the download logic from J2O.views.run_input_download with an
+    independent BlitzGateway connection bound to the OMERO web session and
+    publishes progress via the shared Django cache (Redis), which both the web
+    process and the Celery workers can read. Status payload structure:
+
+    {"download_id": ..., "status": "queued"|"running"|"done"|"error",
+     "omero_user": <owning user>, "http_status": <view status on completion>,
+     "result": <JSON result of the download on success>,
+     "error": <error message on failure>, "trace": <traceback on failure>}
+
+    URL: dispatched by J2O/save_input_to_server/, polled via J2O/check_input_download_status/<download_id>/
+    param download_id: Unique identifier of the download (also used as the Celery task id and cache key suffix)
+    param session_uuid: Unique identifier of a OMERO web session. Used to connect back to the web session.
+    param host: Host address of the OMERO web client. Used to connect back to the web session.
+    param port: Port of the OMERO web client. Used to connect back to the web session.
+    param out_dir: Absolute path of the destination directory on the server filesystem
+    param input_key: Folder structure mode: 'folder-path', 'folder-paths', 'file-name', or 'file-names'
+    param raw_ids: List of prefixed OMERO IDs (e.g. "Dataset:123") to download
+    param omero_user_name: Username of the OMERO user who started the download (used for ownership checks)
+    """
+    # Deferred import: J2O.views imports J2O.tasks at module level, so a
+    # module-level import here would create a circular import.
+    from J2O.views import run_input_download
+
+    status_key = f"j2o_input_download_{download_id}"
+
+    def publish_status(status, **extra):
+        payload = {"download_id": download_id, "status": status, "omero_user": omero_user_name}
+        payload.update(extra)
+        cache.set(status_key, payload, timeout=INPUT_DOWNLOAD_STATUS_TTL)
+
+    # Connect to OMERO session
+    conn = BlitzGateway(host=host, port=port)
+    try:
+        ok = conn.connect(sUuid=session_uuid)
+        if not ok:
+            publish_status("error", error="Unable to connect to OMERO session for background download")
+            return
+
+        # Enable keepAlive to outmaneuver the session dying during long downloads when the browser is closed
+        conn.c.enableKeepAlive(300)
+
+        publish_status("running")
+
+        # Reuse the exact download logic of the former synchronous view
+        response = run_input_download(conn, out_dir, input_key, raw_ids)
+
+        try:
+            body = json.loads(response.content.decode("utf-8"))
+        except Exception:
+            body = None
+
+        if 200 <= response.status_code < 400:
+            publish_status("done", http_status=response.status_code, result=body)
+        elif isinstance(body, dict) and body.get("error"):
+            # Structured error payload from the download logic (e.g. missing objects, unsupported input_key)
+            publish_status("error", http_status=response.status_code, error=body["error"])
+        else:
+            publish_status("error", http_status=response.status_code,
+                           error=response.content.decode("utf-8", errors="replace")[:2000])
+    except BaseException as err:
+        publish_status("error", error=str(err), trace=traceback.format_exc())
+    finally:
+        if conn:
+            conn.close(hard=False)
